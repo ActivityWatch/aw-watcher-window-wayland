@@ -95,11 +95,31 @@ impl HeartbeatSender {
             self.queue.pop_front();
         }
         while let Some((bucket, event)) = self.queue.front() {
-            if self.client.heartbeat(bucket, event, HEARTBEAT_INTERVAL_MARGIN_S).is_err() {
-                println!("Failed to send heartbeat, {} queued", self.queue.len());
-                return;
+            match self.client.heartbeat(bucket, event, HEARTBEAT_INTERVAL_MARGIN_S) {
+                Ok(()) => {
+                    self.queue.pop_front();
+                }
+                Err(err) => {
+                    // A status the server will never accept (a permanent 4xx such as a
+                    // 404 for a deleted bucket, or a 400 for a malformed event) would
+                    // otherwise sit at the front forever and block every later event
+                    // behind it, because the window and AFK buckets share this queue.
+                    // Drop it and move on. Transient failures (no status, 408/429/5xx)
+                    // keep the event queued so nothing is lost while the server is
+                    // unreachable or overloaded.
+                    let permanent = err
+                        .status()
+                        .map(|s| s.is_client_error() && s.as_u16() != 408 && s.as_u16() != 429)
+                        .unwrap_or(false);
+                    if permanent {
+                        println!("Dropping rejected heartbeat for {bucket}: {err}");
+                        self.queue.pop_front();
+                        continue;
+                    }
+                    println!("Failed to send heartbeat, {} queued", self.queue.len());
+                    return;
+                }
             }
-            self.queue.pop_front();
         }
     }
 }
@@ -267,8 +287,10 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
-    fn heartbeat_rejected_by_server_is_not_silently_dropped() {
-        // Fake aw-server that answers every request with 404 (e.g. bucket deleted / DB reset).
+    fn permanently_rejected_heartbeat_does_not_block_the_queue() {
+        // Fake aw-server that answers every request with a permanent 404 (e.g. the
+        // bucket was deleted). A rejected heartbeat must be dropped, not left at the
+        // front of the shared FIFO where it would block every later window/AFK event.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -276,13 +298,30 @@ mod tests {
                 let mut s = stream.unwrap();
                 let mut buf = [0u8; 8192];
                 let _ = s.read(&mut buf);
-                let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = s.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = s.flush();
+                // Give the client time to read the response before the socket closes,
+                // so the error carries the 404 status rather than a connection reset.
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
         });
         let client = aw_client_rust::blocking::AwClient::new("127.0.0.1", port, "test").unwrap();
         let mut sender = HeartbeatSender::new(client);
         let w = current_window::Window { appid: "firefox".into(), title: "t".into() };
         sender.send("aw-watcher-window_test", &window_to_event(&w));
-        assert_eq!(sender.queue.len(), 1, "404 heartbeat was treated as delivered and dropped");
+        assert!(
+            sender.queue.is_empty(),
+            "a permanently rejected heartbeat stayed queued and would block later events"
+        );
+        // A second event must still be attempted, proving the first one did not poison
+        // the shared FIFO.
+        let w2 = current_window::Window { appid: "kitty".into(), title: "t2".into() };
+        sender.send("aw-watcher-window_test", &window_to_event(&w2));
+        assert!(
+            sender.queue.is_empty(),
+            "the shared queue blocked on an earlier rejected heartbeat"
+        );
     }
 }
