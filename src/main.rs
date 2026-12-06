@@ -94,30 +94,32 @@ impl HeartbeatSender {
         while self.queue.len() > QUEUE_MAX {
             self.queue.pop_front();
         }
-        while let Some((bucket, event)) = self.queue.front() {
-            match self.client.heartbeat(bucket, event, HEARTBEAT_INTERVAL_MARGIN_S) {
-                Ok(()) => {
-                    self.queue.pop_front();
-                }
+        // Try each queued event at most once per flush. A failed bucket must keep
+        // its own FIFO order without preventing the other bucket from draining.
+        let mut blocked = std::collections::HashSet::new();
+        for _ in 0..self.queue.len() {
+            let (bucket, event) = self.queue.pop_front().unwrap();
+            if blocked.contains(&bucket) {
+                self.queue.push_back((bucket, event));
+                continue;
+            }
+            match self.client.heartbeat(&bucket, &event, HEARTBEAT_INTERVAL_MARGIN_S) {
+                Ok(()) => {}
                 Err(err) => {
-                    // A status the server will never accept (a permanent 4xx such as a
-                    // 404 for a deleted bucket, or a 400 for a malformed event) would
-                    // otherwise sit at the front forever and block every later event
-                    // behind it, because the window and AFK buckets share this queue.
-                    // Drop it and move on. Transient failures (no status, 408/429/5xx)
-                    // keep the event queued so nothing is lost while the server is
-                    // unreachable or overloaded.
+                    // Keep 404s: a deleted bucket can be restored while we run.
+                    // Malformed/unauthorized requests are logged and dropped; retry
+                    // timeouts, rate limits, server errors and transport failures.
                     let permanent = err
                         .status()
-                        .map(|s| s.is_client_error() && s.as_u16() != 408 && s.as_u16() != 429)
+                        .map(|s| s.is_client_error() && ![404, 408, 429].contains(&s.as_u16()))
                         .unwrap_or(false);
                     if permanent {
                         println!("Dropping rejected heartbeat for {bucket}: {err}");
-                        self.queue.pop_front();
                         continue;
                     }
-                    println!("Failed to send heartbeat, {} queued", self.queue.len());
-                    return;
+                    println!("Failed to send heartbeat for {bucket}: {err}");
+                    blocked.insert(bucket.clone());
+                    self.queue.push_back((bucket, event));
                 }
             }
         }
@@ -283,45 +285,109 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
-    #[test]
-    fn permanently_rejected_heartbeat_does_not_block_the_queue() {
-        // Fake aw-server that answers every request with a permanent 404 (e.g. the
-        // bucket was deleted). A rejected heartbeat must be dropped, not left at the
-        // front of the shared FIFO where it would block every later window/AFK event.
+    // Consume complete requests before responding: closing with unread request bytes
+    // can turn the intended HTTP status into a connection reset on the client.
+    fn fake_server(responses: Vec<(&'static str, u16)>)
+        -> (aw_client_rust::blocking::AwClient, std::thread::JoinHandle<Vec<Value>>)
+    {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut s = stream.unwrap();
-                let mut buf = [0u8; 8192];
-                let _ = s.read(&mut buf);
-                let _ = s.write_all(
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-                let _ = s.flush();
-                // Give the client time to read the response before the socket closes,
-                // so the error carries the 404 status rather than a connection reset.
-                std::thread::sleep(std::time::Duration::from_millis(50));
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut events = Vec::new();
+            for (bucket, status) in responses {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(std::time::Instant::now() < deadline, "missing heartbeat for {}", bucket);
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(e) => panic!("accept: {}", e),
+                    }
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                // Older clients used a double leading slash; accept either so
+                // replaying this test with the old lock isolates status handling.
+                let request: Vec<_> = line.split_whitespace().collect();
+                assert_eq!(request[0], "POST");
+                assert_eq!(request[1].trim_start_matches('/'), format!("api/0/buckets/{}/heartbeat?pulsetime=6", bucket));
+                let mut length = None;
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" { break; }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let mut body = vec![0; length.expect("request content-length")];
+                reader.read_exact(&mut body).unwrap();
+                events.push(serde_json::from_slice(&body).unwrap());
+                write!(stream, "HTTP/1.1 {} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", status).unwrap();
             }
+            events
         });
         let client = aw_client_rust::blocking::AwClient::new("127.0.0.1", port, "test").unwrap();
+        (client, server)
+    }
+
+    fn test_event() -> aw_client_rust::Event {
+        window_to_event(&current_window::Window { appid: "firefox".into(), title: "t".into() })
+    }
+
+    #[test]
+    fn client_reports_rejected_heartbeat_status() {
+        let (client, server) = fake_server(vec![("window", 404)]);
+        let err = client.heartbeat("window", &test_event(), HEARTBEAT_INTERVAL_MARGIN_S).unwrap_err();
+        assert_eq!(err.status().unwrap().as_u16(), 404);
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn retryable_errors_preserve_events_without_blocking_other_buckets() {
+        for status in [404, 408, 429, 500] {
+            let (client, server) = fake_server(vec![
+                ("window", status),
+                ("window", status),
+                ("window", status), ("afk", 200),
+                ("window", 200), ("window", 200), ("afk", 200),
+            ]);
+            let mut sender = HeartbeatSender::new(client);
+            let first = test_event();
+            sender.send("window", &first);
+            assert_eq!(sender.queue.len(), 1, "status {} lost the event", status);
+            let mut next = first.clone();
+            next.data.insert("title".into(), Value::String("next".into()));
+            sender.send("window", &next);
+            assert_eq!(sender.queue.len(), 2, "later events must wait behind their failed bucket");
+            sender.send("afk", &first);
+            assert_eq!(sender.queue.len(), 2, "the healthy bucket must drain independently");
+            assert_eq!(sender.queue.front().unwrap().0, "window");
+            sender.send("afk", &next);
+            assert!(sender.queue.is_empty());
+            let requests = server.join().unwrap();
+            assert_eq!(requests[4]["data"], serde_json::to_value(&first.data).unwrap());
+            assert_eq!(requests[5]["data"], serde_json::to_value(&next.data).unwrap());
+        }
+    }
+
+    #[test]
+    fn malformed_heartbeat_does_not_block_later_events() {
+        let (client, server) = fake_server(vec![("window", 400), ("window", 200)]);
         let mut sender = HeartbeatSender::new(client);
-        let w = current_window::Window { appid: "firefox".into(), title: "t".into() };
-        sender.send("aw-watcher-window_test", &window_to_event(&w));
-        assert!(
-            sender.queue.is_empty(),
-            "a permanently rejected heartbeat stayed queued and would block later events"
-        );
-        // A second event must still be attempted, proving the first one did not poison
-        // the shared FIFO.
-        let w2 = current_window::Window { appid: "kitty".into(), title: "t2".into() };
-        sender.send("aw-watcher-window_test", &window_to_event(&w2));
-        assert!(
-            sender.queue.is_empty(),
-            "the shared queue blocked on an earlier rejected heartbeat"
-        );
+        sender.send("window", &test_event());
+        assert!(sender.queue.is_empty());
+        sender.send("window", &test_event());
+        assert!(sender.queue.is_empty());
+        assert_eq!(server.join().unwrap().len(), 2);
     }
 }
