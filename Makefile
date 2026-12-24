@@ -6,7 +6,7 @@ help:
 	@echo "Available targets:"
 	@echo "  all             - Build the project (default)"
 	@echo "  build           - Build the project with cargo"
-	@echo "  test            - Run the systemd unit and Makefile tests"
+	@echo "  test            - Run the systemd unit, Makefile and crash tests"
 	@echo "  install         - Install binary and systemd service"
 	@echo "  clean           - Remove build artifacts"
 	@echo "  enable-service  - Enable and start the systemd service"
@@ -50,6 +50,7 @@ test:
 	./tests/makefile_test.sh || [ $$? -eq 77 ]
 	./tests/wait_for_server_test.sh || [ $$? -eq 77 ]
 	./tests/wait_for_wayland_test.sh || [ $$? -eq 77 ]
+	./tests/compositor_crash_test.sh || [ $$? -eq 77 ]
 
 BINARY := target/$(TARGET_DIR)/aw-watcher-window-wayland
 
