@@ -20,7 +20,7 @@ use std::time::Duration;
 use std::os::unix::io::AsRawFd;
 
 use mio::{Poll, Token, PollOpt, Ready, Events};
-use mio::unix::EventedFd;
+use mio::unix::{EventedFd, UnixReady};
 use timerfd::{TimerFd, TimerState, SetTimeFlags};
 
 use serde_json::{Map, Value};
@@ -54,6 +54,56 @@ fn window_to_event(window: &current_window::Window) -> aw_client_rust::Event {
 const STATE_CHANGE: Token = Token(0);
 const TIMER: Token = Token(1);
 
+// Startup: how long to wait for aw-server before giving up (aw-qt may start us first).
+const SERVER_WAIT_MAX: Duration = Duration::from_secs(60);
+const SERVER_WAIT_STEP: Duration = Duration::from_secs(2);
+// Upper bound on heartbeats buffered while the server is unreachable.
+const QUEUE_MAX: usize = 1000;
+
+/// Retry `f` until it succeeds or `SERVER_WAIT_MAX` has passed, logging each wait.
+fn wait_for_server<T, E: std::fmt::Display>(what: &str, mut f: impl FnMut() -> Result<T, E>) -> T {
+    let start = std::time::Instant::now();
+    loop {
+        match f() {
+            Ok(v) => return v,
+            Err(e) => {
+                if start.elapsed() >= SERVER_WAIT_MAX {
+                    panic!("Failed to {} after {}s: {}", what, SERVER_WAIT_MAX.as_secs(), e);
+                }
+                println!("Could not {} ({}), retrying in {}s", what, e, SERVER_WAIT_STEP.as_secs());
+                std::thread::sleep(SERVER_WAIT_STEP);
+            }
+        }
+    }
+}
+
+/// Sends heartbeats, buffering them in a bounded queue while the server is
+/// unreachable and flushing them (oldest first) once it is back.
+struct HeartbeatSender {
+    client: aw_client_rust::blocking::AwClient,
+    queue: std::collections::VecDeque<(String, aw_client_rust::Event)>,
+}
+
+impl HeartbeatSender {
+    fn new(client: aw_client_rust::blocking::AwClient) -> Self {
+        HeartbeatSender { client, queue: std::collections::VecDeque::new() }
+    }
+
+    fn send(&mut self, bucket: &str, event: &aw_client_rust::Event) {
+        self.queue.push_back((bucket.to_string(), event.clone()));
+        while self.queue.len() > QUEUE_MAX {
+            self.queue.pop_front();
+        }
+        while let Some((bucket, event)) = self.queue.front() {
+            if self.client.heartbeat(bucket, event, HEARTBEAT_INTERVAL_MARGIN_S).is_err() {
+                println!("Failed to send heartbeat, {} queued", self.queue.len());
+                return;
+            }
+            self.queue.pop_front();
+        }
+    }
+}
+
 static HEARTBEAT_INTERVAL_MS : u32 = 5000;
 static HEARTBEAT_INTERVAL_MARGIN_S : f64 = (HEARTBEAT_INTERVAL_MS + 1000) as f64 / 1000.0;
 
@@ -62,6 +112,7 @@ fn main() {
     let program = args[0].clone();
     let mut opts = getopts::Options::new();
     opts.optflag("", "testing", "run in testing mode");
+    opts.optflag("", "pause-when-afk", "record no windows while you are away");
     opts.optflag("h", "help", "print this help menu");
     let matches = match opts.parse(&args[1..]) {
         Ok(m) => m,
@@ -77,6 +128,8 @@ fn main() {
     if matches.opt_present("testing") {
         testing = true;
     }
+
+    let pause_when_afk = matches.opt_present("pause-when-afk");
 
     println!("### Setting up display");
     let display = get_wl_display();
@@ -152,10 +205,9 @@ fn main() {
     let hostname = gethostname::gethostname().into_string().unwrap();
     let window_bucket = format!("aw-watcher-window_{}", hostname);
     let afk_bucket = format!("aw-watcher-afk_{}", hostname);
-    client.create_bucket_simple(&window_bucket, "currentwindow")
-        .expect("Failed to create window bucket");
-    client.create_bucket_simple(&afk_bucket, "afkstatus")
-        .expect("Failed to create afk bucket");
+    wait_for_server("create window bucket", || client.create_bucket_simple(&window_bucket, "currentwindow"));
+    wait_for_server("create afk bucket", || client.create_bucket_simple(&afk_bucket, "afkstatus"));
+    let mut sender = HeartbeatSender::new(client);
 
     println!("### Watcher is now running");
     let mut events = Events::with_capacity(1);
@@ -166,74 +218,61 @@ fn main() {
             match event.token() {
                 STATE_CHANGE => {
                     //println!("state change!");
+                    // If the compositor died, the connection fd is hung up. Exit
+                    // so systemd can restart us against the new compositor.
+                    // Calling dispatch() on a dead connection must be avoided: it
+                    // busy-loops forever inside wayland-client 0.24, whose flush()
+                    // retry loop never breaks out on EPIPE.
+                    // Fixes: https://github.com/ActivityWatch/aw-watcher-window-wayland/issues/9
+                    let readiness = UnixReady::from(event.readiness());
+                    if readiness.is_hup() || readiness.is_error() {
+                        eprintln!("Lost connection to the Wayland compositor, exiting");
+                        std::process::exit(1);
+                    }
                     event_queue
                         .dispatch(|_, _| { /* we ignore unfiltered messages */ } )
                         .expect("event_queue dispatch failure");
 
-                    // Only send window heartbeats when not AFK. This prevents window
-                    // events from extending into AFK periods, which would cause a
-                    // systematic ~2-minute overlap between window events and AFK gaps
-                    // (because the not-afk AFK event timestamp is backdated by the
-                    // idle timeout while window events are not).
-                    // Fixes: https://github.com/ActivityWatch/aw-watcher-window-wayland/issues/8
-                    //        https://github.com/ActivityWatch/aw-watcher-window-wayland/issues/5
-                    if !is_idle_active || !idle::is_currently_afk() {
-                        if let Some(ref prev_window) = prev_window {
-                            let window_event = window_to_event(&prev_window);
-                            if client.heartbeat(&window_bucket, &window_event, HEARTBEAT_INTERVAL_MARGIN_S).is_err() {
-                                println!("Failed to send heartbeat");
-                                break;
-                            }
-                        }
-
-                        match current_window::get_focused_window() {
-                            Some(current_window) => {
-                                let window_event = window_to_event(&current_window);
-                                if client.heartbeat(&window_bucket, &window_event, HEARTBEAT_INTERVAL_MARGIN_S).is_err() {
-                                    println!("Failed to send heartbeat");
-                                    break;
-                                }
-                                prev_window = Some(current_window);
-                            },
-                            None => {
-                                prev_window = None;
-                            },
-                        }
+                    if let Some(ref prev_window) = prev_window {
+                        let window_event = window_to_event(&prev_window);
+                        sender.send(&window_bucket, &window_event);
                     }
-                    // While AFK we deliberately leave prev_window untouched: the next
-                    // not-AFK tick re-queries the focused window before sending a
-                    // heartbeat anyway, so updating it here would only buy being one
-                    // tick fresher at the cost of a Wayland round-trip every 5s while idle.
+
+                    // While paused no window counts as focused, so the timer sends none.
+                    // Coming back is a state change too and looks up the window again.
+                    let focused_window = if pause_when_afk && idle::is_currently_afk() {
+                        None
+                    } else {
+                        current_window::get_focused_window()
+                    };
+                    match focused_window {
+                        Some(current_window) => {
+                            let window_event = window_to_event(&current_window);
+                            sender.send(&window_bucket, &window_event);
+                            prev_window = Some(current_window);
+                        },
+                        None => {
+                            prev_window = None;
+                        },
+                    }
 
                     if is_idle_active {
                         let afk_event = idle::get_current_afk_event();
-                        if client.heartbeat(&afk_bucket, &afk_event, HEARTBEAT_INTERVAL_MARGIN_S).is_err() {
-                            println!("Failed to send heartbeat");
-                            break;
-                        }
+                        sender.send(&afk_bucket, &afk_event);
                     }
                 },
                 TIMER => {
                     //println!("timer!");
                     timer.read();
 
-                    // Only send window heartbeats when not AFK (see STATE_CHANGE comment)
-                    if !is_idle_active || !idle::is_currently_afk() {
-                        if let Some(ref prev_window) = prev_window {
-                            let window_event = window_to_event(&prev_window);
-                            if client.heartbeat(&window_bucket, &window_event, HEARTBEAT_INTERVAL_MARGIN_S).is_err() {
-                                println!("Failed to send heartbeat");
-                                break;
-                            }
-                        }
+                    if let Some(ref prev_window) = prev_window {
+                        let window_event = window_to_event(&prev_window);
+                        sender.send(&window_bucket, &window_event);
                     }
 
                     if is_idle_active {
                         let afk_event = idle::get_current_afk_event();
-                        if client.heartbeat(&afk_bucket, &afk_event, HEARTBEAT_INTERVAL_MARGIN_S).is_err() {
-                            println!("Failed to send heartbeat");
-                            break;
-                        }
+                        sender.send(&afk_bucket, &afk_event);
                     }
                 },
                 _ => panic!("Invalid token!")
