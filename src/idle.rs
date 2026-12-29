@@ -18,6 +18,8 @@ struct AfkState {
     is_afk: bool,
     state_start: DateTime<Utc>,
     timeout: Duration,
+    /// When the watcher last ran, to notice that the computer slept.
+    last_seen: DateTime<Utc>,
     /// Events that complete a change of state and still have to be sent, oldest first.
     pending: Vec<AwEvent>,
 }
@@ -33,8 +35,19 @@ impl AfkState {
             is_afk: false,
             state_start: now,
             timeout: Duration::milliseconds(timeout_ms as i64),
+            last_seen: now,
             pending: Vec::new(),
         }
+    }
+
+    /// Has to come first whenever the watcher runs. After a sleep, the last input can't be
+    /// dated back to before the computer woke up: the compositor's timer may stand still
+    /// during sleep, and what happened then is not known.
+    fn notice_sleep(&mut self, now: DateTime<Utc>) {
+        if now - self.last_seen > self.timeout {
+            self.state_start = now;
+        }
+        self.last_seen = now;
     }
 
     /// The latest time at which the user is known to have been active. The compositor
@@ -46,6 +59,7 @@ impl AfkState {
     /// Ends the current state and starts the other one where it ended, so that no time
     /// is left between the two.
     fn set_afk(&mut self, afk: bool, now: DateTime<Utc>) {
+        self.notice_sleep(now);
         if afk == self.is_afk {
             return;
         }
@@ -64,10 +78,11 @@ impl AfkState {
     /// The events to send now: what completes earlier changes of state, then a
     /// heartbeat for the current state.
     fn take_events(&mut self, now: DateTime<Utc>) -> Vec<AwEvent> {
+        self.notice_sleep(now);
         let mut events = std::mem::take(&mut self.pending);
         // A heartbeat covers only the moment it is about, not everything since
         // state_start: while the computer sleeps, nobody knows.
-        let timestamp = if self.is_afk { now } else { self.last_guaranteed_activity(now) };
+        let timestamp = if self.is_afk { std::cmp::max(now, self.state_start) } else { self.last_guaranteed_activity(now) };
         events.push(afk_event(self.is_afk, timestamp, timestamp));
         events
     }
@@ -225,6 +240,7 @@ mod tests {
     fn a_single_key_press_between_two_absences() {
         let mut s = AfkState::new(start(), TIMEOUT_S as u32 * 1000);
         let mut bucket = Vec::new();
+        run(&mut s, &mut bucket, 0, 120);
         s.set_afk(true, at(120));
         run(&mut s, &mut bucket, 120, 600);
         s.set_afk(false, at(600));
@@ -246,13 +262,14 @@ mod tests {
     fn both_changes_before_the_next_heartbeat_are_kept() {
         let mut s = AfkState::new(start(), TIMEOUT_S as u32 * 1000);
         let mut bucket = Vec::new();
+        run(&mut s, &mut bucket, 0, 200);
         s.set_afk(true, at(200));
         s.set_afk(false, at(201));
         record(&mut bucket, s.take_events(at(202)));
         assert_eq!(
             bucket,
             vec![
-                row("not-afk", 80_000, 80_000),
+                row("not-afk", 0, 80_000),
                 row("afk", 80_001, 201_000),
                 row("not-afk", 201_001, 201_001),
             ]
@@ -266,6 +283,38 @@ mod tests {
         run(&mut s, &mut bucket, 0, 301);
         // The computer sleeps from 300 s to 5000 s, then a key is pressed.
         run(&mut s, &mut bucket, 5000, 5301);
-        assert_eq!(bucket, vec![row("not-afk", 0, 180_000), row("not-afk", 4_880_000, 5_180_000)]);
+        assert_eq!(bucket, vec![row("not-afk", 0, 180_000), row("not-afk", 5_000_000, 5_180_000)]);
+    }
+
+    #[test]
+    fn afk_does_not_start_during_sleep() {
+        let mut s = AfkState::new(start(), TIMEOUT_S as u32 * 1000);
+        let mut bucket = Vec::new();
+        // Last input at 280 s, asleep from 300 s to 5000 s, and nobody is there after that.
+        // The compositor's timer stood still, so it reports idleness only at 5100 s.
+        run(&mut s, &mut bucket, 0, 301);
+        run(&mut s, &mut bucket, 5000, 5100);
+        s.set_afk(true, at(5100));
+        run(&mut s, &mut bucket, 5100, 5301);
+        assert_eq!(
+            bucket,
+            vec![
+                row("not-afk", 0, 180_000),
+                row("not-afk", 5_000_000, 5_000_000),
+                row("afk", 5_000_001, 5_300_000),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_first_thing_after_sleep_can_be_the_report_of_idleness() {
+        let mut s = AfkState::new(start(), TIMEOUT_S as u32 * 1000);
+        let mut bucket = Vec::new();
+        run(&mut s, &mut bucket, 0, 301);
+        s.set_afk(true, at(5000));
+        run(&mut s, &mut bucket, 5000, 5101);
+        assert_eq!(bucket[0], row("not-afk", 0, 180_000));
+        assert_eq!(bucket.last().unwrap(), &row("afk", 5_000_001, 5_100_000));
+        assert_eq!(bucket.len(), 3);
     }
 }
