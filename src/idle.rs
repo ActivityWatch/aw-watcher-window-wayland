@@ -9,62 +9,93 @@ use aw_client_rust::Event as AwEvent;
 
 use wayland_client::protocol::wl_seat::WlSeat;
 
+/// Between the end of one state and the start of the next, as in aw-watcher-afk. With two
+/// events at the same time, a server can't tell which one is the last: aw-server-rust of
+/// v0.13.2 overwrites the finished one with the next heartbeat.
+const STATE_GAP_MS: i64 = 1;
+
 struct AfkState {
     is_afk: bool,
     state_start: DateTime<Utc>,
-    timeout_ms: u32,
+    timeout: Duration,
+    /// Events that complete a change of state and still have to be sent, oldest first.
+    pending: Vec<AwEvent>,
 }
 
 lazy_static! {
-    static ref AFK_STATE_LOCKED: Mutex<AfkState> = Mutex::new(AfkState {
-        is_afk: false,
-        state_start: Utc::now(),
-        timeout_ms: 0, /* gets set in start on assign_idle_timeout */
-    });
+    static ref AFK_STATE_LOCKED: Mutex<AfkState> =
+        Mutex::new(AfkState::new(Utc::now(), 0 /* gets set in init_afk_state */));
+}
+
+impl AfkState {
+    fn new(now: DateTime<Utc>, timeout_ms: u32) -> Self {
+        AfkState {
+            is_afk: false,
+            state_start: now,
+            timeout: Duration::milliseconds(timeout_ms as i64),
+            pending: Vec::new(),
+        }
+    }
+
+    /// The latest time at which the user is known to have been active. The compositor
+    /// only tells us about the lack of input once the whole timeout has passed.
+    fn last_guaranteed_activity(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        std::cmp::max(now - self.timeout, self.state_start)
+    }
+
+    /// Ends the current state and starts the other one where it ended, so that no time
+    /// is left between the two.
+    fn set_afk(&mut self, afk: bool, now: DateTime<Utc>) {
+        if afk == self.is_afk {
+            return;
+        }
+        if afk {
+            let last_activity = self.last_guaranteed_activity(now);
+            self.pending.push(afk_event(false, last_activity, last_activity));
+            self.state_start = last_activity + Duration::milliseconds(STATE_GAP_MS);
+            self.pending.push(afk_event(true, self.state_start, std::cmp::max(now, self.state_start)));
+        } else {
+            self.pending.push(afk_event(true, now, now));
+            self.state_start = now + Duration::milliseconds(STATE_GAP_MS);
+        }
+        self.is_afk = afk;
+    }
+
+    /// The events to send now: what completes earlier changes of state, then a
+    /// heartbeat for the current state.
+    fn take_events(&mut self, now: DateTime<Utc>) -> Vec<AwEvent> {
+        let mut events = std::mem::take(&mut self.pending);
+        // A heartbeat covers only the moment it is about, not everything since
+        // state_start: while the computer sleeps, nobody knows.
+        let timestamp = if self.is_afk { now } else { self.last_guaranteed_activity(now) };
+        events.push(afk_event(self.is_afk, timestamp, timestamp));
+        events
+    }
+}
+
+fn afk_event(is_afk: bool, start: DateTime<Utc>, end: DateTime<Utc>) -> AwEvent {
+    let status = if is_afk { "afk" } else { "not-afk" };
+    let mut data = Map::new();
+    data.insert("status".to_string(), Value::String(status.to_string()));
+    AwEvent {
+        id: None,
+        timestamp: start,
+        duration: end - start,
+        data,
+    }
 }
 
 fn init_afk_state(timeout_ms: u32) {
-    let mut afk_state = AFK_STATE_LOCKED.lock().expect("Unable to lock");
-    afk_state.state_start = Utc::now();
-    afk_state.timeout_ms = timeout_ms;
+    *AFK_STATE_LOCKED.lock().expect("Unable to lock") = AfkState::new(Utc::now(), timeout_ms);
 }
 
 fn set_afk_state(afk: bool) {
-    let mut afk_state = AFK_STATE_LOCKED.lock().expect("Unable to lock");
-    afk_state.is_afk = afk;
-    afk_state.state_start = Utc::now();
+    AFK_STATE_LOCKED.lock().expect("Unable to lock").set_afk(afk, Utc::now());
 }
 
-pub fn get_current_afk_event() -> AwEvent {
-    let afk_state = AFK_STATE_LOCKED.lock().expect("Unable to take lock");
-
-    let now = Utc::now();
-
-    let timestamp = match afk_state.is_afk {
-        true => now,
-        false => {
-            let last_guaranteed_activity =
-                now - Duration::milliseconds(afk_state.timeout_ms as i64);
-            match last_guaranteed_activity > afk_state.state_start {
-                true => last_guaranteed_activity,
-                false => afk_state.state_start,
-            }
-        }
-    };
-
-    let mut data = Map::new();
-    let json_afk_state = match afk_state.is_afk {
-        true => Value::String("afk".to_string()),
-        false => Value::String("not-afk".to_string()),
-    };
-    data.insert("status".to_string(), json_afk_state);
-
-    AwEvent {
-        id: None,
-        timestamp: timestamp,
-        duration: Duration::milliseconds(0),
-        data,
-    }
+/// The AFK events to send now, oldest first.
+pub fn take_afk_events() -> Vec<AwEvent> {
+    AFK_STATE_LOCKED.lock().expect("Unable to lock").take_events(Utc::now())
 }
 
 pub fn assign_kde_idle_timeout(globals: &wayland_client::GlobalManager,
@@ -131,4 +162,110 @@ pub fn assign_ext_idle_notify(globals: &wayland_client::GlobalManager,
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TIMEOUT_S: i64 = 120;
+    const PULSETIME_S: i64 = 6;
+
+    fn start() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap()
+    }
+
+    fn at(s: i64) -> DateTime<Utc> {
+        start() + Duration::seconds(s)
+    }
+
+    /// Joins events as the server does with heartbeats: (status, start, end) in ms.
+    fn record(bucket: &mut Vec<(String, i64, i64)>, events: Vec<AwEvent>) {
+        for e in events {
+            let status = e.data["status"].as_str().unwrap().to_string();
+            let from = (e.timestamp - start()).num_milliseconds();
+            let to = from + e.duration.num_milliseconds();
+            match bucket.last_mut() {
+                Some(l) if l.0 == status && from >= l.1 && from <= l.2 + PULSETIME_S * 1000 => {
+                    l.2 = std::cmp::max(l.2, to)
+                }
+                _ => bucket.push((status, from, to)),
+            }
+        }
+    }
+
+    /// Runs the watcher from `from` to `to` with a heartbeat every 5 seconds.
+    fn run(s: &mut AfkState, bucket: &mut Vec<(String, i64, i64)>, from: i64, to: i64) {
+        for t in (from..to).step_by(5) {
+            record(bucket, s.take_events(at(t)));
+        }
+    }
+
+    fn row(status: &str, from: i64, to: i64) -> (String, i64, i64) {
+        (status.to_string(), from, to)
+    }
+
+    #[test]
+    fn afk_starts_at_the_last_input_and_ends_at_the_next() {
+        let mut s = AfkState::new(start(), TIMEOUT_S as u32 * 1000);
+        let mut bucket = Vec::new();
+        // Last input at 303 s, back at 1002 s, between two heartbeats both times.
+        run(&mut s, &mut bucket, 0, 423);
+        s.set_afk(true, at(423));
+        run(&mut s, &mut bucket, 423, 1002);
+        s.set_afk(false, at(1002));
+        run(&mut s, &mut bucket, 1002, 1300);
+        assert_eq!(bucket[0], row("not-afk", 0, 303_000));
+        assert_eq!(bucket[1], row("afk", 303_001, 1_002_000));
+        assert_eq!((bucket[2].0.as_str(), bucket[2].1), ("not-afk", 1_002_001));
+        assert_eq!(bucket.len(), 3);
+    }
+
+    #[test]
+    fn a_single_key_press_between_two_absences() {
+        let mut s = AfkState::new(start(), TIMEOUT_S as u32 * 1000);
+        let mut bucket = Vec::new();
+        s.set_afk(true, at(120));
+        run(&mut s, &mut bucket, 120, 600);
+        s.set_afk(false, at(600));
+        run(&mut s, &mut bucket, 600, 720);
+        s.set_afk(true, at(720));
+        run(&mut s, &mut bucket, 720, 901);
+        assert_eq!(
+            bucket,
+            vec![
+                row("not-afk", 0, 0),
+                row("afk", 1, 600_000),
+                row("not-afk", 600_001, 600_001),
+                row("afk", 600_002, 900_000),
+            ]
+        );
+    }
+
+    #[test]
+    fn both_changes_before_the_next_heartbeat_are_kept() {
+        let mut s = AfkState::new(start(), TIMEOUT_S as u32 * 1000);
+        let mut bucket = Vec::new();
+        s.set_afk(true, at(200));
+        s.set_afk(false, at(201));
+        record(&mut bucket, s.take_events(at(202)));
+        assert_eq!(
+            bucket,
+            vec![
+                row("not-afk", 80_000, 80_000),
+                row("afk", 80_001, 201_000),
+                row("not-afk", 201_001, 201_001),
+            ]
+        );
+    }
+
+    #[test]
+    fn sleep_is_not_recorded_as_either() {
+        let mut s = AfkState::new(start(), TIMEOUT_S as u32 * 1000);
+        let mut bucket = Vec::new();
+        run(&mut s, &mut bucket, 0, 301);
+        // The computer sleeps from 300 s to 5000 s, then a key is pressed.
+        run(&mut s, &mut bucket, 5000, 5301);
+        assert_eq!(bucket, vec![row("not-afk", 0, 180_000), row("not-afk", 4_880_000, 5_180_000)]);
+    }
 }
