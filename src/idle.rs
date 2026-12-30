@@ -108,6 +108,10 @@ fn set_afk_state(afk: bool) {
     AFK_STATE_LOCKED.lock().expect("Unable to lock").set_afk(afk, Utc::now());
 }
 
+pub fn is_currently_afk() -> bool {
+    AFK_STATE_LOCKED.lock().expect("Unable to take lock").is_afk
+}
+
 /// The AFK events to send now, oldest first.
 pub fn take_afk_events() -> Vec<AwEvent> {
     AFK_STATE_LOCKED.lock().expect("Unable to lock").take_events(Utc::now())

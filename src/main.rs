@@ -112,6 +112,7 @@ fn main() {
     let program = args[0].clone();
     let mut opts = getopts::Options::new();
     opts.optflag("", "testing", "run in testing mode");
+    opts.optflag("", "pause-when-afk", "record no windows while you are away");
     opts.optflag("h", "help", "print this help menu");
     let matches = match opts.parse(&args[1..]) {
         Ok(m) => m,
@@ -127,6 +128,8 @@ fn main() {
     if matches.opt_present("testing") {
         testing = true;
     }
+
+    let pause_when_afk = matches.opt_present("pause-when-afk");
 
     println!("### Setting up display");
     let display = get_wl_display();
@@ -235,7 +238,14 @@ fn main() {
                         sender.send(&window_bucket, &window_event);
                     }
 
-                    match current_window::get_focused_window() {
+                    // While paused no window counts as focused, so the timer sends none.
+                    // Coming back is a state change too and looks up the window again.
+                    let focused_window = if pause_when_afk && idle::is_currently_afk() {
+                        None
+                    } else {
+                        current_window::get_focused_window()
+                    };
+                    match focused_window {
                         Some(current_window) => {
                             let window_event = window_to_event(&current_window);
                             sender.send(&window_bucket, &window_event);

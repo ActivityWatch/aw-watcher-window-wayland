@@ -26,6 +26,13 @@ Reports both window and afk status to the buckets aw-watcher-window and aw-watch
 
 If you want to autostart aw-watcher-window-wayland without aw-qt, you can use the .desktop file provided in this git
 
+### Options
+
+- `--pause-when-afk`: record no windows while you are away (no input for two minutes).
+  By default they are still recorded, and ActivityWatch leaves that time out when it shows
+  your activity. With this option, the web UI's "Always count as active pattern" can't count
+  time without input, such as calls or long reading: there is nothing recorded to match.
+
 ### Compatibility
 
 Only supports wayland window managers that implement the following wayland protocols:
