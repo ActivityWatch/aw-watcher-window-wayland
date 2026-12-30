@@ -257,8 +257,9 @@ fn main() {
                     }
 
                     if is_idle_active {
-                        let afk_event = idle::get_current_afk_event();
-                        sender.send(&afk_bucket, &afk_event);
+                        for afk_event in idle::take_afk_events() {
+                            sender.send(&afk_bucket, &afk_event);
+                        }
                     }
                 },
                 TIMER => {
@@ -271,8 +272,9 @@ fn main() {
                     }
 
                     if is_idle_active {
-                        let afk_event = idle::get_current_afk_event();
-                        sender.send(&afk_bucket, &afk_event);
+                        for afk_event in idle::take_afk_events() {
+                            sender.send(&afk_bucket, &afk_event);
+                        }
                     }
                 },
                 _ => panic!("Invalid token!")
